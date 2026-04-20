@@ -1,0 +1,265 @@
+/*
+  ESP32 Battery Monitoring Client - DS18B20 + INA219
+  Sends sensor data to Flask Battery Management System
+*/
+
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <INA219_WE.h>
+#include <ArduinoJson.h>
+
+// ============== USER CONFIG ==============
+// IMPORTANT: Update this IP to match your Flask server!
+// Look for the line "Running on http://X.X.X.X:5000" when you start Flask
+const char* WIFI_SSID     = "Varun";
+const char* WIFI_PASSWORD = "123456789";
+const char* SERVER_URL    = "http://10.188.142.43:5000/api/battery-data";  // ← UPDATED!
+
+// Pins
+#define DS18B20_PIN 4
+#define I2C_SDA     21
+#define I2C_SCL     22
+
+// Timings
+const unsigned long READING_INTERVAL       = 5000UL;   // 5 seconds (changed from 10)
+const unsigned long WIFI_RECONNECT_BACKOFF = 10000UL;
+const unsigned long WIFI_CONNECT_TIMEOUT   = 15000UL;
+
+// Globals
+OneWire oneWire(DS18B20_PIN);
+DallasTemperature tempSensor(&oneWire);
+INA219_WE ina219(0x40);
+
+unsigned long lastReadingMillis = 0;
+unsigned long lastWiFiAttempt   = 0;
+unsigned long wifiConnectStart  = 0;
+bool tryingConnect = false;
+
+void startWiFiAttempt() {
+  if (WiFi.status() == WL_CONNECTED) {
+    tryingConnect = false;
+    return;
+  }
+
+  if (tryingConnect) {
+    if (millis() - wifiConnectStart > WIFI_CONNECT_TIMEOUT) {
+      Serial.println("[WiFi] Connect attempt stuck -> forcing disconnect");
+      WiFi.disconnect(true);
+      delay(200);
+      tryingConnect = false;
+    } else {
+      return;
+    }
+  }
+
+  if (millis() - lastWiFiAttempt < WIFI_RECONNECT_BACKOFF) {
+    return;
+  }
+
+  Serial.printf("[WiFi] Connecting to '%s'\n", WIFI_SSID);
+  WiFi.disconnect(true);
+  delay(100);
+  WiFi.mode(WIFI_STA);
+  delay(100);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  
+  wifiConnectStart = millis();
+  lastWiFiAttempt  = millis();
+  tryingConnect    = true;
+}
+
+void checkWiFiAfterAttempt() {
+  if (tryingConnect && WiFi.status() == WL_CONNECTED) {
+    Serial.println("[WiFi] ✅ Connected!");
+    Serial.printf("[WiFi] IP: %s\n", WiFi.localIP().toString().c_str());
+    Serial.printf("[WiFi] RSSI: %d dBm\n", WiFi.RSSI());
+    tryingConnect = false;
+  }
+}
+
+void printWiFiStatus() {
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[WiFi] ✅ Connected | RSSI: %d dBm | IP: %s\n", 
+                  WiFi.RSSI(), WiFi.localIP().toString().c_str());
+  } else {
+    Serial.printf("[WiFi] ❌ Disconnected | Status: %d\n", WiFi.status());
+  }
+}
+
+float readTemperatureC() {
+  tempSensor.requestTemperatures();
+  delay(200);
+  float t = tempSensor.getTempCByIndex(0);
+  if (t == DEVICE_DISCONNECTED_C || t == 85.0) return NAN;
+  return t;
+}
+
+float readBusVoltage() {
+  float v = ina219.getBusVoltage_V();
+  if (isnan(v)) return NAN;
+  return v;
+}
+
+float readCurrent_mA() {
+  float i = ina219.getCurrent_mA();
+  if (isnan(i)) return NAN;
+  return i;
+}
+
+bool postJSON(float tempC, float vbus, float current_mA) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[POST] ❌ WiFi not connected");
+    return false;
+  }
+
+  // Create JSON document
+  StaticJsonDocument<256> doc;
+  
+  // Use exact field names expected by Flask
+  if (isnan(tempC))      doc["temp_c"]     = nullptr; 
+  else                   doc["temp_c"]     = round(tempC * 1000.0) / 1000.0;  // Round to 3 decimals
+  
+  if (isnan(vbus))       doc["battery_v"]  = nullptr; 
+  else                   doc["battery_v"]  = round(vbus * 1000.0) / 1000.0;   // Round to 3 decimals
+  
+  if (isnan(current_mA)) doc["current_ma"] = nullptr; 
+  else                   doc["current_ma"] = round(current_mA * 10.0) / 10.0; // Round to 1 decimal
+  
+  doc["created_at"] = "";  // Flask will add timestamp
+
+  // Serialize to string
+  String payload;
+  serializeJson(doc, payload);
+
+  HTTPClient http;
+  http.setTimeout(7000);
+  http.begin(SERVER_URL);
+  http.addHeader("Content-Type", "application/json");
+
+  Serial.println("[POST] 📤 Sending:");
+  Serial.println(payload);
+
+  int code = http.POST(payload);
+  
+  if (code > 0) {
+    Serial.printf("[POST] ✅ HTTP %d\n", code);
+    
+    if (code >= 200 && code < 300) {
+      String resp = http.getString();
+      Serial.println("[POST] Response:");
+      Serial.println(resp);
+      
+      // Parse response to show predictions if available
+      StaticJsonDocument<512> respDoc;
+      DeserializationError error = deserializeJson(respDoc, resp);
+      
+      if (!error && respDoc.containsKey("predictions")) {
+        JsonObject pred = respDoc["predictions"];
+        if (!pred.isNull()) {
+          Serial.println("\n🔮 AI Predictions:");
+          if (pred.containsKey("soh")) 
+            Serial.printf("   SOH: %.2f%%\n", pred["soh"].as<float>());
+          if (pred.containsKey("rul")) 
+            Serial.printf("   RUL: %.0f cycles\n", pred["rul"].as<float>());
+          if (pred.containsKey("anomaly")) 
+            Serial.printf("   Anomaly: %s\n", pred["anomaly"].as<bool>() ? "⚠️ YES" : "✅ NO");
+          Serial.println();
+        }
+      }
+      
+      http.end();
+      return true;
+    } else {
+      Serial.printf("[POST] ⚠️ Server returned code %d\n", code);
+      String resp = http.getString();
+      Serial.println("[POST] Response: " + resp);
+      http.end();
+      return false;
+    }
+  } else {
+    Serial.printf("[POST] ❌ Error: %s\n", http.errorToString(code).c_str());
+    http.end();
+    return false;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println("\n========================================");
+  Serial.println("🔋 ESP32 Battery Monitoring Client");
+  Serial.println("   AI-Powered BMS Integration");
+  Serial.println("========================================");
+  Serial.printf("📡 Server: %s\n", SERVER_URL);
+  Serial.printf("📶 WiFi: %s\n", WIFI_SSID);
+  Serial.println("========================================\n");
+
+  // Initialize I2C
+  Wire.begin(I2C_SDA, I2C_SCL);
+  
+  // Initialize DS18B20
+  tempSensor.begin();
+  Serial.println("[DS18B20] Scanning...");
+  int cnt = tempSensor.getDeviceCount();
+  Serial.printf("[DS18B20] Found %d device(s)\n", cnt);
+
+  // Initialize INA219
+  Serial.println("[INA219] Initializing...");
+  if (!ina219.init()) {
+    Serial.println("[INA219] ❌ Failed - check wiring!");
+  } else {
+    Serial.println("[INA219] ✅ OK");
+  }
+
+  // Start WiFi
+  startWiFiAttempt();
+  Serial.println("\n[Setup] ✅ Done\n");
+}
+
+void loop() {
+  // Handle WiFi connection
+  startWiFiAttempt();
+  checkWiFiAfterAttempt();
+
+  // Periodic WiFi status
+  static unsigned long lastDbg = 0;
+  if (millis() - lastDbg > 30000) {  // Every 30 seconds
+    printWiFiStatus();
+    lastDbg = millis();
+  }
+
+  // Read and send sensor data
+  if (millis() - lastReadingMillis >= READING_INTERVAL) {
+    lastReadingMillis = millis();
+
+    Serial.println("\n========================================");
+    Serial.println("📊 Reading Sensors...");
+
+    float t = readTemperatureC();
+    float v = readBusVoltage();
+    float i = readCurrent_mA();
+
+    Serial.printf("🌡️  Temp:    %s °C\n", 
+      isnan(t) ? "N/A" : String(t, 2).c_str());
+    Serial.printf("⚡ Voltage: %s V\n", 
+      isnan(v) ? "N/A" : String(v, 3).c_str());
+    Serial.printf("🔌 Current: %s mA\n", 
+      isnan(i) ? "N/A" : String(i, 2).c_str());
+    
+    Serial.println();
+
+    bool ok = postJSON(t, v, i);
+    if (ok) {
+      Serial.println("✅ Data sent successfully!");
+    } else {
+      Serial.println("❌ Failed to send data");
+    }
+    Serial.println("========================================\n");
+  }
+
+  delay(100);
+}
